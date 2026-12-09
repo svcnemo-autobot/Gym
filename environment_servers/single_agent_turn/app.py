@@ -26,7 +26,6 @@ from nemo_gym.agents import (
     AGENT_OWNED_SANDBOX_ID_HEADER,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
-    AgentOutcome,
     AgentOutcomePolicyConfig,
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
@@ -36,6 +35,7 @@ from nemo_gym.agents import (
     agent_outcome_credentials_rejected,
     agent_outcome_policy,
     confirmed_policy_response_timeout,
+    reported_agent_outcome,
     verification_failure_fields,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, rollout_path_prefix
@@ -250,6 +250,16 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
     # A pairing moved off the legacy_agent relay then keeps skipping as its agent's /run did.
     skip_verification: bool | None = None
     skip_verification_reward: float | None = None
+    seed_observation: Literal["append_to_input", "replace_input"] = Field(
+        default="append_to_input",
+        description=(
+            "What the agent receives when the resources seed returns an observation. append_to_input: the row's input "
+            "(responses_create_params.input), then the observation as one more user message. replace_input: the "
+            "observation alone, as one user message, for a resources server that builds the episode's whole prompt at "
+            "the seed while its rows carry an input of their own. The resources seed and /verify receive the row's "
+            "input either way, and so does the agent when the seed returns no observation."
+        ),
+    )
     max_episode_steps: PositiveInt | None = Field(
         default=None,
         description=(
@@ -1198,7 +1208,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     async def _invoke_agent(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> NeMoGymResponse:
         params = request.task.task_input.responses_create_params
         if handles.observation:
-            input_items = params.input
+            input_items = [] if self.config.seed_observation == "replace_input" else params.input
             if isinstance(input_items, str):
                 input_items = [NeMoGymEasyInputMessage(role="user", content=input_items)] if input_items else []
             params = params.model_copy(
@@ -1625,12 +1635,12 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         """Rebuild only the cause selected by this failed reply and matching its outcome."""
         if response.status != "failed":
             return None
+        outcome = reported_agent_outcome(response)
         try:
-            outcome = AgentOutcome.model_validate_json((response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY, ""))
             report = FailureReport.model_validate((response.model_extra or {}).get("failure_report"))
         except (ValidationError, TypeError):
             return None
-        if report.omitted or report.failure_id is None:
+        if outcome is None or report.omitted or report.failure_id is None:
             return None
         selected = report.events[report.failure_id]
         if selected.failure_kind != outcome.failure_kind:
