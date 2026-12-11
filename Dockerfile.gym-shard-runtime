@@ -1,0 +1,56 @@
+# syntax=docker/dockerfile:1
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Runtime preparation only. Source: 6198c80355609784d5c4e16761edac8ee75776aa.
+# Recipe inputs: root pyproject f30bf3973ad29eaa5ccb7432f6c489f4dd71c212,
+# root lock 7960ba37e9732284efd2fed94f81c3ca04ff8cb3,
+# cli/env.py 947b6e786b391db39db345cbcea05b359902690a,
+# supervisor/server_venv.py 81bda2bd7a18fc2acec8a74f9f0ec7ad23ba6d4a.
+# Component manifests and locks are supplied by this same immutable source tree.
+FROM 766267172432.dkr.ecr.us-east-1.amazonaws.com/gym@sha256:95c17dc3903056bbe5731117847a17d6c4fdd11ff8297123904ed3503122f1ce
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends docker.io \
+    && dpkg-query -W docker.io && rm -rf /var/lib/apt/lists/*
+ENV HOME=/home/nemo-runtime \
+    XDG_CACHE_HOME=/opt/nemo-gym/cache/xdg \
+    UV_CACHE_DIR=/opt/nemo-gym/cache/uv \
+    npm_config_cache=/opt/nemo-gym/cache/xdg/npm \
+    NLTK_DATA=/opt/nemo-gym/cache/xdg/nltk_data \
+    TIKTOKEN_CACHE_DIR=/opt/nemo-gym/cache/xdg/tiktoken
+USER 65532:65532
+RUN --mount=type=bind,source=.,target=/tmp/gym-runtime-input <<'SH'
+set -eux
+cp -R --no-preserve=ownership /tmp/gym-runtime-input /tmp/gym-runtime-source
+cd /tmp/gym-runtime-source
+export PYTHONPATH=/tmp/gym-runtime-source
+ng_test_all +setup_only=true +delete_venvs_after_each_test=false \
+    +uv_cache_dir=/opt/nemo-gym/cache/uv +uv_venv_dir=/tmp/gym-runtime-venvs \
+    +num_shards=8 +shard_index=7
+/tmp/gym-runtime-venvs/resources_servers/voicebench/.venv/bin/python - <<'PY'
+import os
+import socket
+import nltk
+socket.setdefaulttimeout(60)
+for name in ('punkt', 'punkt_tab', 'stopwords'):
+    for attempt in range(3):
+        if nltk.download(name, download_dir=os.environ['NLTK_DATA'], quiet=True, raise_on_error=False):
+            break
+    else:
+        raise RuntimeError(f'Could not prepare NLTK resource {name}')
+PY
+python - <<'PY'
+import socket
+import tiktoken
+socket.setdefaulttimeout(60)
+for attempt in range(3):
+    try:
+        tiktoken.get_encoding('cl100k_base').encode('offline tokenizer readiness')
+        break
+    except Exception:
+        if attempt == 2:
+            raise
+PY
+rm -rf /tmp/gym-runtime-venvs /tmp/gym-runtime-source
+SH
+WORKDIR /opt/nemo-gym
+USER root
